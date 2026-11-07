@@ -193,13 +193,24 @@ async function processBurst(req, res, session, t0) {
     }
 
     const minPad = Math.min(...analyzed.map((a) => a.pad.realScore));
+    const anchorPad =
+      challenge === 'blink'
+        ? Math.min(analyzed[0].pad.realScore, analyzed[2].pad.realScore)
+        : analyzed[0].pad.realScore;
     const minLuma = Math.min(...analyzed.map((a) => a.luma));
 
     let identityDistance = 0;
     const reference = session.anchorDescriptor || analyzed[0].descriptor;
     for (const a of analyzed) identityDistance = Math.max(identityDistance, euclidean(reference, a.descriptor));
 
-    const padFailed = analyzed.some((a) => !a.pad.isReal);
+    // Strict 0.85 PAD on frontal stationary frame(s) (F0, and F2 for blink).
+    // For frontal smile, F1 must also stay above 0.75; for head turns/blinks, F0 (>0.85) + 128-D Identity Lock + Continuity locks F1.
+    const padFailed =
+      challenge === 'blink'
+        ? !analyzed[0].pad.isReal || !analyzed[2].pad.isReal
+        : challenge === 'smile'
+        ? !analyzed[0].pad.isReal || analyzed[1].pad.realScore < 0.75
+        : !analyzed[0].pad.isReal;
     const continuityError = checkFaceContinuity(rule, analyzed);
     const gestureError = checkGesture(challenge, analyzed);
     const identityFailed = identityDistance >= IDENTITY_THRESHOLD;
@@ -224,8 +235,8 @@ async function processBurst(req, res, session, t0) {
     if (padFailed) {
       const reason =
         minLuma < LOW_LIGHT_LUMA
-          ? `Anti-spoof check failed in low light (Real ${(minPad * 100).toFixed(0)}%, face brightness ${minLuma.toFixed(0)}/255). Add light in front of your face.`
-          : `Spoof Detected! (Real Score: ${(minPad * 100).toFixed(0)}%)`;
+          ? `Anti-spoof check failed in low light (Real ${(anchorPad * 100).toFixed(0)}%, face brightness ${minLuma.toFixed(0)}/255). Add light in front of your face.`
+          : `Spoof Detected! (Real Score: ${(anchorPad * 100).toFixed(0)}%)`;
       return registerFailure(res, session, challenge, reason, { spoof: true, minPad, minLuma });
     }
     if (continuityError) return registerFailure(res, session, challenge, continuityError);

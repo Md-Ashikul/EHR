@@ -116,16 +116,21 @@ export default function RegisterDoctor() {
   const serverWaitMsRef = useRef(0);
   const windowMsRef = useRef(DEFAULT_WINDOW_MS);
   const registrationTokenRef = useRef(null);
+  const startingSessionRef = useRef(false);
 
   // Camera selection (lets you pick DroidCam / external webcams) + face brightness meter
   const [cameras, setCameras] = useState([]);
   const [cameraId, setCameraId] = useState("");
   const [faceLuma, setFaceLuma] = useState(null);
 
+  // --- PART A: Filter out virtual/deepfake injection cameras ---
   const handleUserMedia = async () => {
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
-      setCameras(devices.filter((d) => d.kind === "videoinput"));
+      const validCameras = devices.filter(
+        (d) => d.kind === "videoinput" && !/obs|manycam|splitcam|snap camera|xsplit|vcam/i.test(d.label)
+      );
+      setCameras(validCameras);
     } catch (e) {
       console.error("Camera enumeration failed:", e);
     }
@@ -148,6 +153,7 @@ export default function RegisterDoctor() {
     sessionStartedRef.current = null; // CRITICAL FIX: Enforce null on reset
     serverWaitMsRef.current = 0;
     windowMsRef.current = DEFAULT_WINDOW_MS;
+    startingSessionRef.current = false;
     setChallengeOrder([]);
     setChallengeIndex(0);
     setCompletedSteps([]);
@@ -306,10 +312,11 @@ export default function RegisterDoctor() {
       // Client detection is only a trigger hint; the server re-detects at the strict 0.50 confidence.
       const trackerOptions = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.3 });
 
-      // startT = time of the last "before" frame (eyes open / neutral face) held in startCanvas.
+      // --- PART B: State variables for gesture tracking ---
       let startT = null;
       let blinkDip = null;
       let baselineEar = null;
+      let gestureHold = 0;
       let lastChallengeId = null;
       let frameCount = 0;
       let networkFailures = 0;
@@ -322,6 +329,7 @@ export default function RegisterDoctor() {
         startT = null;
         blinkDip = null;
         baselineEar = null;
+        gestureHold = 0;
       };
 
       while (!cancelled) {
@@ -448,6 +456,12 @@ export default function RegisterDoctor() {
               continue;
             }
 
+            // --- PART C STARTS HERE: Guard startSession & Capture Sharp Burst ---
+            if (startingSessionRef.current) {
+              await sleep(50);
+              continue;
+            }
+            startingSessionRef.current = true;
             setLockPhase("locked");
             setBottomStatus("Face locked. Starting secure session...");
             try {
@@ -456,6 +470,8 @@ export default function RegisterDoctor() {
               setError(e.message);
               endSession();
               break;
+            } finally {
+              startingSessionRef.current = false;
             }
             if (cancelled) break;
             transitionUntil = performance.now() + STEP_TRANSITION_BUFFER_MS;
@@ -491,11 +507,11 @@ export default function RegisterDoctor() {
               }
               baselineEar = metrics.ear;
             }
-            const isOpen = metrics.ear >= BLINK_OPEN_EAR && metrics.ear > baselineEar * 0.9;
-            const closedThreshold = Math.min(0.26, baselineEar * 0.75);
+            const isOpen = metrics.ear >= BLINK_OPEN_EAR && metrics.ear > baselineEar * 0.85;
+            const closedThreshold = Math.min(0.27, baselineEar * 0.78);
 
             if (!blinkDip) {
-              if (isOpen) {
+              if (isOpen && jitter <= 0.03) {
                 startCtx.drawImage(rawCanvas, 0, 0);
                 startT = now;
                 baselineEar = baselineEar * 0.9 + metrics.ear * 0.1;
@@ -511,7 +527,7 @@ export default function RegisterDoctor() {
               if (now - startT > BLINK_MAX_MS) {
                 // Eyes stayed shut too long — a natural blink reopens quickly.
                 resetGestureState();
-              } else if (isOpen) {
+              } else if (isOpen && now - blinkDip.t >= 40) {
                 burst = [
                   { canvas: startCanvas, t: startT },
                   { canvas: peakCanvas, t: blinkDip.t },
@@ -522,8 +538,8 @@ export default function RegisterDoctor() {
           } else {
             const isNeutral =
               challengeId === "smile"
-                ? metrics.happy < 0.3 && metrics.smile < 0.415
-                : metrics.yaw >= NEUTRAL_YAW[0] && metrics.yaw <= NEUTRAL_YAW[1];
+                ? metrics.happy < 0.35 && metrics.smile < 0.415
+                : metrics.yaw >= 0.88 && metrics.yaw <= 1.15;
             const isGesture =
               challengeId === "left"
                 ? metrics.yaw > 1.38
@@ -531,20 +547,29 @@ export default function RegisterDoctor() {
                 ? metrics.yaw < 0.72
                 : metrics.happy > 0.7 || metrics.smile > 0.42;
 
-            if (isNeutral) {
+            // Only update F0 (startCanvas) when the head is steady so F0 has zero motion blur for MiniFASNet
+            if (isNeutral && jitter <= 0.025) {
               startCtx.drawImage(rawCanvas, 0, 0);
               startT = now;
+              gestureHold = 0;
             } else if (isGesture && startT !== null) {
               const age = now - startT;
               if (age > NEUTRAL_MAX_AGE_MS) {
                 setBottomStatus("Too slow — face the camera again, then " + meta.label.toLowerCase());
                 startT = null;
+                gestureHold = 0;
               } else if (age >= NEUTRAL_MIN_AGE_MS) {
-                burst = [
-                  { canvas: startCanvas, t: startT },
-                  { canvas: rawCanvas, t: now },
-                ];
+                gestureHold += 1;
+                // Wait 1 extra frame so the head/mouth decelerates and F1 is sharp
+                if (gestureHold >= 2 || jitter <= 0.02) {
+                  burst = [
+                    { canvas: startCanvas, t: startT },
+                    { canvas: rawCanvas, t: now },
+                  ];
+                }
               }
+            } else {
+              gestureHold = 0;
             }
           }
 
@@ -553,7 +578,9 @@ export default function RegisterDoctor() {
             continue;
           }
 
-          const frames = burst.map((f) => ({ image: f.canvas.toDataURL("image/jpeg", 0.92), t: f.t }));
+          const frames = burst.map((f) => ({ image: f.canvas.toDataURL("image/jpeg", 0.98), t: f.t }));
+          // --- PART C ENDS HERE ---
+
           resetGestureState();
           setBottomStatus("Verifying " + meta.label.toUpperCase() + " & Anti-Spoofing on server...");
 

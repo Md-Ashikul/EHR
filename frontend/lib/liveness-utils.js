@@ -56,6 +56,7 @@ function getExpandedBox(box, imgWidth, imgHeight, scale) {
   const centerY = y + height / 2;
   const maxAllowedSize = Math.min(imgWidth, imgHeight);
   const rawSize = Math.max(width, height) * scale;
+  // Strictly enforce a 1:1 square crop that fits inside the frame dimensions
   const size = Math.max(16, Math.min(Math.floor(maxAllowedSize), Math.floor(rawSize)));
 
   let left = Math.floor(centerX - size / 2);
@@ -66,11 +67,13 @@ function getExpandedBox(box, imgWidth, imgHeight, scale) {
   if (left + size > imgWidth) left = Math.max(0, imgWidth - size);
   if (top + size > imgHeight) top = Math.max(0, imgHeight - size);
 
+  const squareSize = Math.min(size, imgWidth - left, imgHeight - top);
+
   return {
     left: Math.floor(left),
     top: Math.floor(top),
-    width: Math.min(size, imgWidth - Math.floor(left)),
-    height: Math.min(size, imgHeight - Math.floor(top)),
+    width: squareSize,
+    height: squareSize,
   };
 }
 
@@ -80,7 +83,7 @@ async function preprocessForMiniFASNet(imageBuffer, faceBox, scale) {
 
   const { data } = await sharp(imageBuffer)
     .extract(cropBox)
-    .resize(80, 80, { fit: 'fill' })
+    .resize(80, 80, { fit: 'fill', kernel: sharp.kernel.mitchell })
     .removeAlpha()
     .raw()
     .toBuffer({ resolveWithObject: true });
