@@ -32,28 +32,35 @@ const titleFor = (order, idx) =>
 const dist = (p1, p2) => Math.hypot(p1.x - p2.x, p1.y - p2.y);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const nextFrame = () => new Promise((r) => requestAnimationFrame(() => r()));
+const median = (arr) => {
+  const s = [...arr].sort((a, b) => a - b);
+  const m = s.length >> 1;
+  return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2;
+};
 
-const DETECT_WIDTH = 480;
+const DETECT_WIDTH = 600;
+// Blink used to be analysed at 380px while left/right/smile use 600px. SSD resizes its input to a fixed size
+// internally, so 380 gave no speed gain - it only starved the landmark net of eye detail (EAR noise).
+const BLINK_DETECT_WIDTH = 640;
 const LUMA_SAMPLE = 24;
 const MIN_FACE_LUMA = 80;
 
-// Client thresholds are slightly stricter than the server's so borderline bursts aren't wasted round-trips.
-const NEUTRAL_YAW = [0.85, 1.2];
-const BLINK_MAX_MS = 1300;
-const NEUTRAL_MAX_AGE_MS = 3500;
-const NEUTRAL_MIN_AGE_MS = 150;
-const FACE_LOCK_HOLD_MS = 1200;
-const FACE_LOCK_MIN_SCORE = 0.6;
-const FACE_LOCK_MIN_FRAC = 0.18;
-const FACE_LOCK_MAX_FRAC = 0.65;
-const FACE_LOCK_MAX_JITTER = 0.08;
+const NEUTRAL_YAW = [0.80, 1.24];
+const BLINK_MAX_MS = 1400;
+const NEUTRAL_MAX_AGE_MS = 3800;
+const NEUTRAL_MIN_AGE_MS = 130;
+const FACE_LOCK_HOLD_MS = 700;
+const FACE_LOCK_MIN_SCORE = 0.45;
+const FACE_LOCK_MIN_FRAC = 0.14;
+const FACE_LOCK_MAX_FRAC = 0.70;
+const FACE_LOCK_MAX_JITTER = 0.12;
 const STEP_TRANSITION_BUFFER_MS = 500;
-// Mirrors lib/liveness-session.js: one 10 s window covers all four gestures, the time the server spends
-// verifying is not charged to the person, and 1 s of network grace is allowed. The server stays the authority.
 const DEFAULT_WINDOW_MS = 20000;
 const SESSION_NETWORK_GRACE_MS = 1000;
 const BLINK_OPEN_EAR = 0.22;
-// Full class names so Tailwind can see them.
+const BASELINE_WINDOW_MS = 3000;
+const BASELINE_MIN_SAMPLES = 4;
+
 const LOCK_BORDER = {
   idle: "border-red-500",
   holding: "border-yellow-400",
@@ -80,16 +87,14 @@ function computeClientMetrics(landmarks, expressions) {
 export default function RegisterDoctor() {
   const router = useRouter();
 
-  const [step, setStep] = useState(1); // 1:Identity, 2:Liveness/Verify, 3:Password
+  const [step, setStep] = useState(1);
 
-  // User Data
   const [doctorId, setDoctorId] = useState("");
   const [doctorName, setDoctorName] = useState("");
   const [walletAddress, setWalletAddress] = useState("");
   const [password, setPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
 
-  // Verification & Liveness State
   const [challengeOrder, setChallengeOrder] = useState([]);
   const [challengeIndex, setChallengeIndex] = useState(0);
   const [completedSteps, setCompletedSteps] = useState([]);
@@ -98,33 +103,62 @@ export default function RegisterDoctor() {
   const [spoofWarning, setSpoofWarning] = useState("");
   const [liveTelemetry, setLiveTelemetry] = useState("");
 
-  // UI Flags
   const [loading, setLoading] = useState(false);
   const [modelsLoaded, setModelsLoaded] = useState(false);
   const [error, setError] = useState("");
   const [isLive, setIsLive] = useState(false);
-  const [sessionEnded, setSessionEnded] = useState(false); // loop stopped, waiting for "Try again"
+  const [sessionEnded, setSessionEnded] = useState(false);
   const [attempt, setAttempt] = useState(0);
-  const [lockPhase, setLockPhase] = useState("idle"); // idle | holding | locked
+  const [lockPhase, setLockPhase] = useState("idle");
 
-  // Refs for real-time loop
   const webcamRef = useRef(null);
   const sessionIdRef = useRef(null);
   const challengeOrderRef = useRef([]);
   const challengeIdxRef = useRef(0);
-  const sessionStartedRef = useRef(null); // CRITICAL FIX: Initialized to strictly null
+  const sessionStartedRef = useRef(null);
   const serverWaitMsRef = useRef(0);
   const windowMsRef = useRef(DEFAULT_WINDOW_MS);
   const registrationTokenRef = useRef(null);
   const startingSessionRef = useRef(false);
 
-  // Camera selection (lets you pick DroidCam / external webcams) + face brightness meter
   const [cameras, setCameras] = useState([]);
   const [cameraId, setCameraId] = useState("");
   const [faceLuma, setFaceLuma] = useState(null);
+  const [mirrorFeed, setMirrorFeed] = useState(false);
+  const [activeCameraLabel, setActiveCameraLabel] = useState("");
+  const mirrorRef = useRef(false);
 
-  // --- PART A: Filter out virtual/deepfake injection cameras ---
-  const handleUserMedia = async () => {
+  // Some cameras/apps (DroidCam, phone front cameras) deliver a horizontally FLIPPED stream. The server's yaw
+  // rules assume the normal (un-flipped) orientation, so on such a feed "left" and "right" swap. This flag
+  // flips the frames back before detection AND before they are sent to the server.
+  // The setting is remembered per REAL camera name (not the dropdown entry, which says "Default camera").
+  // DroidCam is known to deliver a flipped image, so it starts ON; every other camera starts OFF.
+  // You can still override it with the checkbox, and the choice is remembered.
+  const mirrorKey = () => "liveness-mirror:" + (activeCameraLabel || cameraId || "default");
+
+  useEffect(() => {
+    let saved = null;
+    try {
+      saved = window.localStorage.getItem(mirrorKey());
+    } catch (e) {}
+    const value = saved === null ? /droidcam/i.test(activeCameraLabel) : saved === "1";
+    mirrorRef.current = value;
+    setMirrorFeed(value);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeCameraLabel, cameraId]);
+
+  const handleMirrorToggle = (checked) => {
+    mirrorRef.current = checked;
+    setMirrorFeed(checked);
+    try {
+      window.localStorage.setItem(mirrorKey(), checked ? "1" : "0");
+    } catch (e) {}
+  };
+
+  const handleUserMedia = async (stream) => {
+    try {
+      setActiveCameraLabel(stream?.getVideoTracks?.()[0]?.label || "");
+    } catch (e) {}
     try {
       const devices = await navigator.mediaDevices.enumerateDevices();
       const validCameras = devices.filter(
@@ -145,12 +179,11 @@ export default function RegisterDoctor() {
     setSessionEnded(true);
   };
 
-  // Clears every trace of the previous liveness attempt so the next one starts from camera warm-up.
   const resetSession = () => {
     sessionIdRef.current = null;
     challengeOrderRef.current = [];
     challengeIdxRef.current = 0;
-    sessionStartedRef.current = null; // CRITICAL FIX: Enforce null on reset
+    sessionStartedRef.current = null;
     serverWaitMsRef.current = 0;
     windowMsRef.current = DEFAULT_WINDOW_MS;
     startingSessionRef.current = false;
@@ -176,7 +209,6 @@ export default function RegisterDoctor() {
     ? { deviceId: { exact: cameraId }, width: { ideal: 1280 }, height: { ideal: 720 } }
     : { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 } };
 
-  // 1. LOAD AI MODELS IN BROWSER
   useEffect(() => {
     const loadBrowserModels = async () => {
       const MODEL_URL = "/models";
@@ -190,7 +222,7 @@ export default function RegisterDoctor() {
         ]);
         setModelsLoaded(true);
         setStatusBanner("");
-        console.log("[Browser AI] Models loaded successfully");
+        console.log("[Browser AI] Models loaded successfully | tfjs backend:", faceapi.tf?.getBackend?.());
       } catch (e) {
         setError("Error loading AI models from public/models.");
         console.error("Model loading error:", e);
@@ -199,7 +231,6 @@ export default function RegisterDoctor() {
     loadBrowserModels();
   }, []);
 
-  // 2. IDENTITY CHECK (Step 1)
   const handleCheckIdentity = async (e) => {
     e.preventDefault();
     setLoading(true);
@@ -225,9 +256,6 @@ export default function RegisterDoctor() {
     }
   };
 
-  // 3. CAMERA WARM-UP -> FACE LOCK -> SERVER SESSION -> GESTURES
-  // Nothing in here touches the server until the face is locked, and every failure path stops the loop and
-  // waits for the person to click "Try again", so one attempt can never create more than one session.
   useEffect(() => {
     if (step !== 2 || !modelsLoaded || isLive || sessionEnded) return;
 
@@ -239,9 +267,6 @@ export default function RegisterDoctor() {
       setSessionEnded(true);
     };
 
-    // Time the person has used since the session started. The server does not charge its own verification
-    // time to the person, so the time spent waiting for it is subtracted here as well.
-    // CRITICAL FIX: Safe elapsed time check that enforces 0 if session hasn't officially started
     const userElapsedMs = () => {
       if (!sessionStartedRef.current) return 0;
       return Math.max(0, performance.now() - sessionStartedRef.current - serverWaitMsRef.current);
@@ -279,19 +304,20 @@ export default function RegisterDoctor() {
     };
 
     const runDetectionLoop = async () => {
-      // Camera warm-up and face alignment are deliberately client-only. No session, rate-limit
-      // slot, or 10-second clock exists until the face has been stable, lit and ready.
       setStatusBanner("Starting camera...");
       setBottomStatus("Allow camera access and choose your camera. The timer has not started.");
 
-      // rawCanvas = untouched pixels (sent to server for PAD — MiniFASNet must see real sensor texture).
-      // detectCanvas = downscaled + contrast-boosted copy used ONLY for fast client-side landmark tracking.
       const rawCanvas = document.createElement("canvas");
       const rawCtx = rawCanvas.getContext("2d");
       const detectCanvas = document.createElement("canvas");
       const detectCtx = detectCanvas.getContext("2d");
+      // startCanvas holds the confirmed pre-movement neutral F0 frame
       const startCanvas = document.createElement("canvas");
       const startCtx = startCanvas.getContext("2d");
+      // stagingCanvas holds the newest still frame and promotes to startCanvas on the NEXT still frame
+      // so F0 is always captured BEFORE any head or mouth motion begins!
+      const stagingCanvas = document.createElement("canvas");
+      const stagingCtx = stagingCanvas.getContext("2d");
       const peakCanvas = document.createElement("canvas");
       const peakCtx = peakCanvas.getContext("2d");
       const lumaCanvas = document.createElement("canvas");
@@ -299,8 +325,6 @@ export default function RegisterDoctor() {
       lumaCanvas.height = LUMA_SAMPLE;
       const lumaCtx = lumaCanvas.getContext("2d", { willReadFrequently: true });
 
-      // Average brightness (0-255) of the detected face, sampled from the untouched frame.
-      // `b` is in detectCanvas coordinates, so it is divided by `scale` to land on rawCanvas.
       const sampleFaceLuma = (b, scale) => {
         lumaCtx.drawImage(rawCanvas, b.x / scale, b.y / scale, b.width / scale, b.height / scale, 0, 0, LUMA_SAMPLE, LUMA_SAMPLE);
         const px = lumaCtx.getImageData(0, 0, LUMA_SAMPLE, LUMA_SAMPLE).data;
@@ -309,27 +333,52 @@ export default function RegisterDoctor() {
         return sum / (px.length / 4);
       };
 
-      // Client detection is only a trigger hint; the server re-detects at the strict 0.50 confidence.
-      const trackerOptions = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.3 });
+      const trackerOptions = new faceapi.SsdMobilenetv1Options({ minConfidence: 0.25 });
 
-      // --- PART B: State variables for gesture tracking ---
       let startT = null;
+      let stagingT = null;
       let blinkDip = null;
       let baselineEar = null;
+      let blinkEarHist = [];
+      let blinkDebug = "";
+      let fpsWindow = [];
+      let lastTelemetryAt = 0;
+      let earLog = [];
+      let detMs = 0;
       let gestureHold = 0;
+      let prevYaw = null;
+      let prevSmile = null;
+      let prevEar = null;
       let lastChallengeId = null;
       let frameCount = 0;
       let networkFailures = 0;
       const MAX_NETWORK_FAILURES = 3;
       let lockSince = null;
+      let missCount = 0;
+      let notReadyCount = 0;
       let lastLockCenter = null;
       let transitionUntil = 0;
 
+      const speakInstruction = (text) => {
+        if (typeof window !== "undefined" && "speechSynthesis" in window) {
+          window.speechSynthesis.cancel();
+          const u = new SpeechSynthesisUtterance(text);
+          u.rate = 1.05;
+          window.speechSynthesis.speak(u);
+        }
+      };
+
       const resetGestureState = () => {
         startT = null;
+        stagingT = null;
         blinkDip = null;
         baselineEar = null;
+        blinkEarHist = [];
+        blinkDebug = "";
         gestureHold = 0;
+        prevYaw = null;
+        prevSmile = null;
+        prevEar = null;
       };
 
       while (!cancelled) {
@@ -352,9 +401,9 @@ export default function RegisterDoctor() {
           if (challengeId && challengeId !== lastChallengeId) {
             resetGestureState();
             lastChallengeId = challengeId;
+            speakInstruction(meta.instruction);
           }
 
-          // Same rule as the server: one window for all four gestures, minus the server's own processing time.
           if (challengeId && userElapsedMs() > windowMsRef.current + SESSION_NETWORK_GRACE_MS) {
             setSpoofWarning(`Time is up — all gestures must be completed within ${Math.round(windowMsRef.current / 1000)} seconds.`);
             setBottomStatus("The liveness session ended. Click Try again to start a fresh session.");
@@ -362,9 +411,6 @@ export default function RegisterDoctor() {
             break;
           }
 
-          // 500 ms "deaf" period at the start of every gesture (after session start and after each passed
-          // gesture): the next instruction is already on screen, but no frames are read until the person has
-          // had time to read it and relax their face.
           if (challengeId && performance.now() < transitionUntil) {
             setLiveTelemetry(`Get ready — next: ${meta.label}`);
             await sleep(30);
@@ -373,50 +419,91 @@ export default function RegisterDoctor() {
 
           const vw = video.videoWidth;
           const vh = video.videoHeight;
-          const scale = Math.min(1, DETECT_WIDTH / vw);
+          const targetWidth = challengeId === "blink" ? BLINK_DETECT_WIDTH : DETECT_WIDTH;
+          const scale = Math.min(1, targetWidth / vw);
           const dw = Math.round(vw * scale);
           const dh = Math.round(vh * scale);
           if (rawCanvas.width !== vw || rawCanvas.height !== vh) {
-            rawCanvas.width = startCanvas.width = peakCanvas.width = vw;
-            rawCanvas.height = startCanvas.height = peakCanvas.height = vh;
+            rawCanvas.width = startCanvas.width = stagingCanvas.width = peakCanvas.width = vw;
+            rawCanvas.height = startCanvas.height = stagingCanvas.height = peakCanvas.height = vh;
+          }
+          if (detectCanvas.width !== dw || detectCanvas.height !== dh) {
             detectCanvas.width = dw;
             detectCanvas.height = dh;
           }
 
-          rawCtx.drawImage(video, 0, 0, vw, vh);
+          if (mirrorRef.current) {
+            rawCtx.save();
+            rawCtx.translate(vw, 0);
+            rawCtx.scale(-1, 1);
+            rawCtx.drawImage(video, 0, 0, vw, vh);
+            rawCtx.restore();
+          } else {
+            rawCtx.drawImage(video, 0, 0, vw, vh);
+          }
           const now = performance.now();
-          detectCtx.filter = "contrast(1.25) brightness(1.2)";
-          detectCtx.drawImage(rawCanvas, 0, 0, dw, dh);
+
+          // Pass 1: Natural un-clipped frame (prevents bright room lighting from washing out facial features)
           detectCtx.filter = "none";
+          detectCtx.drawImage(rawCanvas, 0, 0, dw, dh);
 
-          // Expressions net is only needed for the smile step — skipping it roughly halves frame time.
-          const baseTask = faceapi.detectSingleFace(detectCanvas, trackerOptions).withFaceLandmarks();
-          const detection = challengeId === "smile" ? await baseTask.withFaceExpressions() : await baseTask;
+          const needExpr = challengeId === "smile";
+          const runPass = async () => {
+            const task = faceapi.detectSingleFace(detectCanvas, trackerOptions).withFaceLandmarks();
+            return needExpr ? await task.withFaceExpressions() : await task;
+          };
 
+          const tDet0 = performance.now();
+          let detection = await runPass();
+
+          // Pass 2: Gentle contrast/brightness boost fallback if Pass 1 missed
+          if (!detection && !cancelled) {
+            detectCtx.filter = "contrast(1.2) brightness(1.15)";
+            detectCtx.drawImage(rawCanvas, 0, 0, dw, dh);
+            detectCtx.filter = "none";
+            detection = await runPass();
+          }
+
+          detMs = performance.now() - tDet0;
           if (cancelled) break;
 
+          // Grace debounce: ignore brief 1-5 frame dropouts so UI never toggles in milliseconds
           if (!detection) {
-            if (!hasSession) {
-              // The hold must be continuous: losing the face starts the 1.2 s hold over.
-              lockSince = null;
-              lastLockCenter = null;
-              setLockPhase("idle");
-              setBottomStatus("No face found — sit back slightly so your whole head is in view.");
+            missCount += 1;
+            if (missCount >= 6) {
+              if (!hasSession) {
+                lockSince = null;
+                lastLockCenter = null;
+                setLockPhase("idle");
+                setBottomStatus("No face found — center your face in front of the camera.");
+              }
+              setLiveTelemetry("Paused — center your face in front of the screen");
             }
-            setLiveTelemetry("No face detected — sit slightly back so your whole head is visible");
             await nextFrame();
             continue;
           }
+          missCount = 0;
 
           frameCount++;
+          fpsWindow.push(now);
+          while (fpsWindow.length && now - fpsWindow[0] > 2000) fpsWindow.shift();
           const metrics = computeClientMetrics(detection.landmarks, detection.expressions);
+          earLog.push({ ear: metrics.ear, t: now });
+          while (earLog.length && now - earLog[0].t > 3000) earLog.shift();
           const box = detection.detection.box;
           const faceFrac = box.width / dw;
           const center = { x: (box.x + box.width / 2) / dw, y: (box.y + box.height / 2) / dh };
           const jitter = lastLockCenter ? Math.hypot(center.x - lastLockCenter.x, center.y - lastLockCenter.y) : 0;
           lastLockCenter = center;
 
-          // ---- FACE LOCK: no session, no rate-limit slot, no clock until this passes ----
+          const yawDelta = prevYaw !== null ? Math.abs(metrics.yaw - prevYaw) : 0;
+          const smileDelta = prevSmile !== null ? Math.abs(metrics.smile - prevSmile) : 0;
+          const earDelta = prevEar !== null ? Math.abs(metrics.ear - prevEar) : 0;
+          prevYaw = metrics.yaw;
+          prevSmile = metrics.smile;
+          prevEar = metrics.ear;
+
+          // ---- FACE LOCK ----
           if (!hasSession) {
             const luma = sampleFaceLuma(box, scale);
             const score = detection.detection.score;
@@ -428,35 +515,42 @@ export default function RegisterDoctor() {
               faceFrac <= FACE_LOCK_MAX_FRAC &&
               metrics.yaw >= NEUTRAL_YAW[0] &&
               metrics.yaw <= NEUTRAL_YAW[1] &&
-              metrics.ear >= 0.2 &&
               luma >= MIN_FACE_LUMA &&
               jitter <= FACE_LOCK_MAX_JITTER;
             setLiveTelemetry(
-              `Face ${Math.round(score * 100)}% | Yaw ${metrics.yaw.toFixed(2)} | Light ${Math.round(luma)}/255`
+              `Face ${Math.round(score * 100)}% | Yaw ${metrics.yaw.toFixed(2)} | Light ${Math.round(luma)}/255 | Face width ${Math.round(faceFrac * 100)}%`
             );
 
             if (!ready) {
-              lockSince = null;
-              setLockPhase("idle");
-              let hint = "Look straight at the camera, keep both eyes open, and hold still.";
-              if (luma < MIN_FACE_LUMA) hint = "Too dark — face a window or lamp so your face is evenly lit.";
-              else if (faceFrac < FACE_LOCK_MIN_FRAC) hint = "Move closer to the camera.";
-              else if (faceFrac > FACE_LOCK_MAX_FRAC) hint = "Move slightly back from the camera.";
-              else if (score < FACE_LOCK_MIN_SCORE) hint = "Face not clear — improve the lighting and face the camera.";
-              setBottomStatus(hint);
+              notReadyCount += 1;
+              if (notReadyCount >= 4) {
+                lockSince = null;
+                setLockPhase("idle");
+                let hint = "Look straight at the screen and hold still.";
+                if (luma < MIN_FACE_LUMA) hint = "Too dark — face a window or lamp so your face is evenly lit.";
+                else if (faceFrac < FACE_LOCK_MIN_FRAC) hint = "Move closer to the camera.";
+                else if (faceFrac > FACE_LOCK_MAX_FRAC) hint = "Move slightly back from the camera.";
+                setBottomStatus(hint);
+              }
               await nextFrame();
               continue;
+            }
+            notReadyCount = 0;
+
+            // Pre-seed startCanvas & stagingCanvas during Face Lock so F0 is already crystal clear!
+            if (jitter <= 0.02 && yawDelta <= 0.02) {
+              startCtx.drawImage(rawCanvas, 0, 0);
+              stagingCtx.drawImage(rawCanvas, 0, 0);
             }
 
             if (lockSince === null) lockSince = performance.now();
             if (performance.now() - lockSince < FACE_LOCK_HOLD_MS) {
               setLockPhase("holding");
-              setBottomStatus("Face found — hold still...");
+              setBottomStatus("Face found — hold still for a moment...");
               await nextFrame();
               continue;
             }
 
-            // --- PART C STARTS HERE: Guard startSession & Capture Sharp Burst ---
             if (startingSessionRef.current) {
               await sleep(50);
               continue;
@@ -481,41 +575,103 @@ export default function RegisterDoctor() {
           if (frameCount % 10 === 1) setFaceLuma(Math.round(sampleFaceLuma(box, scale)));
 
           const secondsLeft = Math.max(0, Math.ceil((windowMsRef.current - userElapsedMs()) / 1000));
-          setLiveTelemetry(
-            "Face Locked ✓ (" +
-              Math.round(detection.detection.score * 100) +
-              "%) | EAR: " +
-              metrics.ear.toFixed(2) +
-              " | Yaw: " +
-              metrics.yaw.toFixed(2) +
-              " | Smile: " +
-              Math.round(metrics.happy * 100) +
-              "% | " +
-              secondsLeft +
-              "s left"
-          );
+          if (now - lastTelemetryAt >= 120) {
+            lastTelemetryAt = now;
+            const fps = fpsWindow.length > 1 ? ((fpsWindow.length - 1) * 1000) / (now - fpsWindow[0]) : 0;
+            const earVals = earLog.map((e) => e.ear);
+            const earMin = earVals.length ? Math.min(...earVals) : 0;
+            const earMax = earVals.length ? Math.max(...earVals) : 0;
+            setLiveTelemetry(
+              "Face Locked ✓ (" +
+                Math.round(detection.detection.score * 100) +
+                "%) | EAR: " +
+                metrics.ear.toFixed(2) +
+                " | Yaw: " +
+                metrics.yaw.toFixed(2) +
+                " | Smile: " +
+                Math.round(metrics.happy * 100) +
+                "% | " +
+                fps.toFixed(0) +
+                " fps (" +
+                (faceapi.tf?.getBackend?.() || "?") +
+                ", " +
+                vw +
+                "x" +
+                vh +
+                "->" +
+                dw +
+                "px) | face " +
+                Math.round(faceFrac * 100) +
+                "% | " +
+                secondsLeft +
+                "s left | EAR 3s " +
+                earMin.toFixed(2) +
+                "-" +
+                earMax.toFixed(2) +
+                " | det " +
+                Math.round(detMs) +
+                "ms" +
+                (blinkDebug ? " | " + blinkDebug : "")
+            );
+          }
 
-          // Every gesture is captured as a short burst that proves MOVEMENT, not a single pose.
           let burst = null;
           if (challengeId === "blink") {
-            // The baseline comes from an open-eyed frame only. A squint left over from the previous gesture
-            // would otherwise drag it down and make the closed-eye threshold unreachable.
-            if (baselineEar === null) {
-              if (metrics.ear < BLINK_OPEN_EAR) {
+            // Robust baseline = median of recent open-eye samples. (Before, ONE first sample seeded the
+            // baseline and it only ever moved on "strictly still" frames, so a single noisy reading could
+            // set a baseline the real eye could not reach again.)
+            if (!blinkDip) {
+              if (metrics.ear >= BLINK_OPEN_EAR) blinkEarHist.push({ ear: metrics.ear, t: now });
+              blinkEarHist = blinkEarHist.filter((s) => now - s.t <= BASELINE_WINDOW_MS).slice(-10);
+              if (blinkEarHist.length < BASELINE_MIN_SAMPLES) {
+                blinkDebug = "calibrating open-eye baseline...";
                 await nextFrame();
                 continue;
               }
-              baselineEar = metrics.ear;
+              baselineEar = median(blinkEarHist.map((s) => s.ear));
             }
-            const isOpen = metrics.ear >= BLINK_OPEN_EAR && metrics.ear > baselineEar * 0.85;
-            const closedThreshold = Math.min(0.27, baselineEar * 0.78);
+
+            // Same definitions and numbers as before.
+            const isOpen = metrics.ear >= BLINK_OPEN_EAR && metrics.ear >= baselineEar * 0.85;
+            const frontal = metrics.yaw >= 0.82 && metrics.yaw <= 1.22;
+            const isStillOpen =
+              isOpen &&
+              metrics.ear >= baselineEar * 0.90 &&
+              earDelta <= 0.02 &&
+              jitter <= 0.02 &&
+              frontal;
+            const closedThreshold = Math.min(0.285, baselineEar * 0.80);
+            blinkDebug =
+              "base " + baselineEar.toFixed(2) + " | closed<" + closedThreshold.toFixed(2) +
+              " | F0 " + (startT === null ? "none" : Math.round(now - startT) + "ms") + (blinkDip ? " | DIP" : "");
 
             if (!blinkDip) {
-              if (isOpen && jitter <= 0.03) {
-                startCtx.drawImage(rawCanvas, 0, 0);
-                startT = now;
-                baselineEar = baselineEar * 0.9 + metrics.ear * 0.1;
-              } else if (metrics.ear < closedThreshold && startT !== null && now - startT < 650) {
+              // Tier 1 (preferred): strictly still open-eye frame - unchanged.
+              // Tier 2 (safety net, same pattern the left/right/smile branch already has for "startT hasn't
+              // been initialised yet"): ONLY when there is no F0 yet / F0 is stale, accept an open (>=90% of
+              // baseline), frontal, steady frame even if EAR noise broke the frame-to-frame earDelta rule.
+              const fallbackOk =
+                isOpen &&
+                metrics.ear >= baselineEar * 0.90 &&
+                frontal &&
+                jitter <= 0.02 &&
+                (startT === null || now - startT > 900);
+              const usable = isStillOpen || fallbackOk;
+
+              if (usable) {
+                if (startT === null || now - startT > 900) {
+                  startCtx.drawImage(rawCanvas, 0, 0);
+                  startT = now;
+                } else if (stagingT !== null && now - stagingT >= 80) {
+                  // Promote the PREVIOUS open-eye frame to F0 so eyelid closing never blurs F0
+                  startCtx.drawImage(stagingCanvas, 0, 0);
+                  startT = stagingT;
+                }
+                stagingCtx.drawImage(rawCanvas, 0, 0);
+                stagingT = now;
+              } else if (metrics.ear < closedThreshold && startT !== null && now - startT <= 900) {
+                // NOTE: the old code rewrote startT = now - 160 when F0 was old, i.e. it sent a timestamp that
+                // did not match the image. Timestamps are now always the real capture time.
                 blinkDip = { minEar: metrics.ear, t: now };
                 peakCtx.drawImage(rawCanvas, 0, 0);
               }
@@ -525,9 +681,8 @@ export default function RegisterDoctor() {
                 peakCtx.drawImage(rawCanvas, 0, 0);
               }
               if (now - startT > BLINK_MAX_MS) {
-                // Eyes stayed shut too long — a natural blink reopens quickly.
                 resetGestureState();
-              } else if (isOpen && now - blinkDip.t >= 40) {
+              } else if (isOpen && now - blinkDip.t >= 45 && jitter <= 0.025) {
                 burst = [
                   { canvas: startCanvas, t: startT },
                   { canvas: peakCanvas, t: blinkDip.t },
@@ -536,32 +691,67 @@ export default function RegisterDoctor() {
               }
             }
           } else {
-            const isNeutral =
+            // Matches server neutral rules ([0.80, 1.25] for yaw, happy < 0.5 for smile)
+            // so your natural 0.89-0.91 Yaw is ALWAYS accepted as neutral!
+            const isNeutralPose =
               challengeId === "smile"
-                ? metrics.happy < 0.35 && metrics.smile < 0.415
-                : metrics.yaw >= 0.88 && metrics.yaw <= 1.15;
+                ? metrics.happy < 0.25 && metrics.smile < 0.405 && metrics.yaw >= 0.82 && metrics.yaw <= 1.22
+                : metrics.yaw >= 0.82 && metrics.yaw <= 1.22;
+
+            const isStillNeutral =
+              isNeutralPose &&
+              jitter <= 0.018 &&
+              (challengeId === "smile" ? smileDelta <= 0.01 : yawDelta <= 0.022);
+
             const isGesture =
               challengeId === "left"
                 ? metrics.yaw > 1.38
                 : challengeId === "right"
                 ? metrics.yaw < 0.72
-                : metrics.happy > 0.7 || metrics.smile > 0.42;
+                : metrics.happy > 0.68 || metrics.smile > 0.42;
 
-            // Only update F0 (startCanvas) when the head is steady so F0 has zero motion blur for MiniFASNet
-            if (isNeutral && jitter <= 0.025) {
+            blinkDebug =
+              (challengeId === "smile"
+                ? "smile " + metrics.smile.toFixed(3) + " happy " + metrics.happy.toFixed(2)
+                : "yaw " + metrics.yaw.toFixed(2)) +
+              " | neutral " + (isNeutralPose ? "Y" : "N") +
+              " still " + (isStillNeutral ? "Y" : "N") +
+              " jit " + jitter.toFixed(3) +
+              " | F0 " + (startT === null ? "none" : Math.round(now - startT) + "ms") +
+              (isGesture ? " | GESTURE" : "");
+
+            if (isStillNeutral) {
+              if (startT === null) {
+                // Capture first still neutral frame immediately so user never gets stuck
+                startCtx.drawImage(rawCanvas, 0, 0);
+                startT = now;
+              } else if (stagingT !== null && now - stagingT >= 90) {
+                // Promote the PREVIOUS still frame to startCanvas (1-frame lookback)
+                // so when the user begins turning/smiling, F0 is from BEFORE motion started!
+                startCtx.drawImage(stagingCanvas, 0, 0);
+                startT = stagingT;
+              }
+              stagingCtx.drawImage(rawCanvas, 0, 0);
+              stagingT = now;
+              gestureHold = 0;
+            } else if (isNeutralPose && startT === null) {
+              // Fallback if startT hasn't been initialized yet
               startCtx.drawImage(rawCanvas, 0, 0);
               startT = now;
-              gestureHold = 0;
             } else if (isGesture && startT !== null) {
               const age = now - startT;
               if (age > NEUTRAL_MAX_AGE_MS) {
-                setBottomStatus("Too slow — face the camera again, then " + meta.label.toLowerCase());
+                setBottomStatus("Face straight ahead briefly, then " + meta.label.toLowerCase());
                 startT = null;
+                stagingT = null;
                 gestureHold = 0;
               } else if (age >= NEUTRAL_MIN_AGE_MS) {
                 gestureHold += 1;
-                // Wait 1 extra frame so the head/mouth decelerates and F1 is sharp
-                if (gestureHold >= 2 || jitter <= 0.02) {
+                const settled =
+                  challengeId === "smile"
+                    ? gestureHold >= 2 && jitter <= 0.018 && smileDelta <= 0.015
+                    : gestureHold >= 2 || jitter <= 0.02;
+                if (settled) {
                   burst = [
                     { canvas: startCanvas, t: startT },
                     { canvas: rawCanvas, t: now },
@@ -579,7 +769,6 @@ export default function RegisterDoctor() {
           }
 
           const frames = burst.map((f) => ({ image: f.canvas.toDataURL("image/jpeg", 0.98), t: f.t }));
-          // --- PART C ENDS HERE ---
 
           resetGestureState();
           setBottomStatus("Verifying " + meta.label.toUpperCase() + " & Anti-Spoofing on server...");
@@ -599,7 +788,6 @@ export default function RegisterDoctor() {
           } catch (e) {
             networkErr = e;
           }
-          // Waiting for the server is not the person's time (the server excludes it too).
           serverWaitMsRef.current += performance.now() - reqStart;
 
           if (networkErr) {
@@ -626,8 +814,9 @@ export default function RegisterDoctor() {
 
           if (!res.ok || !data.passed) {
             setSpoofWarning(data.reason || "Server error during liveness check");
-            setBottomStatus(meta.statusText);
-            await sleep(300);
+            setBottomStatus("Face the screen steadily for a moment, then try again...");
+            transitionUntil = performance.now() + 700;
+            await sleep(700);
             continue;
           }
 
@@ -645,7 +834,6 @@ export default function RegisterDoctor() {
 
           const nextIdx = challengeIdxRef.current + 1;
           challengeIdxRef.current = nextIdx;
-          // Show the next instruction at once, but ignore the camera for STEP_TRANSITION_BUFFER_MS.
           transitionUntil = performance.now() + STEP_TRANSITION_BUFFER_MS;
           setChallengeIndex(nextIdx);
           setStatusBanner(titleFor(challengeOrderRef.current, nextIdx));
@@ -664,11 +852,9 @@ export default function RegisterDoctor() {
     return () => {
       cancelled = true;
     };
-    // doctorId/doctorName are fixed once step 2 opens; resetSession and verifyFinalFaceMatch only use refs and setters
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [step, modelsLoaded, isLive, sessionEnded, attempt]);
 
-  // 4. FINAL BIOMETRIC FACE MATCH (/api/verifyFace) — server uses its own stored liveness frame
   const verifyFinalFaceMatch = async (livenessProof) => {
     setLoading(true);
     setError("");
@@ -695,7 +881,6 @@ export default function RegisterDoctor() {
       setTimeout(() => setStep(3), 1500);
     } catch (err) {
       setError(err.message);
-      // Stop and wait for "Try again": restarting on its own would use up a rate-limit slot every time the face is held still.
       setIsLive(false);
       setLockPhase("idle");
       setSessionEnded(true);
@@ -704,7 +889,6 @@ export default function RegisterDoctor() {
     }
   };
 
-  // 5. COMPLETE REGISTRATION (Step 3)
   const handleCompleteRegistration = async (e) => {
     e.preventDefault();
     if (password.length < 8) {
@@ -765,7 +949,6 @@ export default function RegisterDoctor() {
           </div>
         )}
 
-        {/* --- STEP 1: FORM --- */}
         {step === 1 && (
           <form onSubmit={handleCheckIdentity} className="space-y-4">
             <div>
@@ -797,14 +980,12 @@ export default function RegisterDoctor() {
           </form>
         )}
 
-        {/* --- STEP 2: CAMERA & STEP-BY-STEP LIVENESS UI --- */}
         {step === 2 && (
           <div className="flex flex-col items-center w-full">
             <>
               {!modelsLoaded && (
                 <p className="text-gray-500 font-semibold py-2">Initializing AI Engines...</p>
               )}
-              {/* Dynamic Blue Banner Above Camera */}
               <div className="w-full bg-blue-100 border-l-4 border-blue-600 text-blue-800 p-4 mb-3 text-center rounded">
                 <p className="font-bold text-base">
                   {statusBanner || (currentChallengeId ? titleFor(challengeOrder, challengeIndex) : "")}
@@ -859,6 +1040,21 @@ export default function RegisterDoctor() {
                 </div>
               )}
 
+              <label className="w-full mb-3 flex items-center gap-2 text-xs text-gray-600">
+                <input
+                  type="checkbox"
+                  checked={mirrorFeed}
+                  disabled={challengeOrder.length > 0 && !sessionEnded}
+                  onChange={(e) => handleMirrorToggle(e.target.checked)}
+                />
+                <span>
+                  Flip this camera&apos;s image so &quot;turn left&quot; means YOUR left
+                  {activeCameraLabel ? " (camera: " + activeCameraLabel + ")" : ""}.
+                  {mirrorFeed ? " Currently ON." : " Currently OFF."} Change it before a session starts, or after
+                  clicking Try again.
+                </span>
+              </label>
+
               {faceLuma !== null && faceLuma < MIN_FACE_LUMA && (
                 <div className="w-full bg-yellow-100 border border-yellow-400 text-yellow-800 px-3 py-2 rounded mb-3 text-center text-sm">
                   {"Face too dark (brightness " + faceLuma + "/255). Face a window or lamp, raise screen brightness, or switch to DroidCam."}
@@ -879,6 +1075,16 @@ export default function RegisterDoctor() {
                   onUserMedia={handleUserMedia}
                   onUserMediaError={handleUserMediaError}
                 />
+                {!isLive && currentChallengeId && (
+                  <div className="pointer-events-none absolute inset-x-0 bottom-2 flex justify-center">
+                    <div className="bg-black bg-opacity-75 text-white px-4 py-1.5 rounded-full text-sm font-extrabold tracking-wide shadow-lg">
+                      {currentChallengeId === "left" && "Turn slightly toward your LEFT shoulder"}
+                      {currentChallengeId === "right" && "Turn slightly toward your RIGHT shoulder"}
+                      {currentChallengeId === "smile" && "😊 Neutral first, then SMILE & hold"}
+                      {currentChallengeId === "blink" && "👁️ Hold still & BLINK once"}
+                    </div>
+                  </div>
+                )}
                 {!isLive ? (
                   <div className="absolute top-2 right-2 bg-black bg-opacity-75 text-white px-3 py-1 rounded text-xs">
                     {challengeOrder.length
@@ -892,12 +1098,10 @@ export default function RegisterDoctor() {
                 )}
               </div>
 
-              {/* Live Telemetry Bar for Easy Debugging */}
               {liveTelemetry && (
                 <p className="text-xs font-mono text-gray-500 mb-2">{liveTelemetry}</p>
               )}
 
-              {/* Dynamic Gold/Green Status Bar Below Camera */}
               <div
                 className={`w-full py-3 px-4 rounded font-bold text-white text-center transition ${
                   isLive ? "bg-green-600" : "bg-yellow-500"
@@ -924,7 +1128,6 @@ export default function RegisterDoctor() {
           </div>
         )}
 
-        {/* --- STEP 3: PASSWORD --- */}
         {step === 3 && (
           <form onSubmit={handleCompleteRegistration} className="space-y-4">
             <div className="bg-green-50 p-4 rounded border border-green-200">

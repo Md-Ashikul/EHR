@@ -1,6 +1,7 @@
 import * as ortNamespace from 'onnxruntime-node';
 import sharp from 'sharp';
 import path from 'path';
+import fs from 'fs/promises';
 
 const ort = ortNamespace.default || ortNamespace;
 
@@ -80,7 +81,21 @@ function getExpandedBox(box, imgWidth, imgHeight, scale) {
 async function preprocessForMiniFASNet(imageBuffer, faceBox, scale) {
   const metadata = await sharp(imageBuffer).metadata();
   const cropBox = getExpandedBox(faceBox, metadata.width, metadata.height, scale);
+  await fs.mkdir(path.join(process.cwd(), 'debug-pad'), {
+    recursive: true
+  });
 
+  await sharp(imageBuffer)
+    .extract(cropBox)
+    .resize(320, 320, { fit: 'fill' })
+    .png()
+    .toFile(
+      path.join(
+        process.cwd(),
+        'debug-pad',
+        `crop_${scale}_${Date.now()}.png`
+      )
+    );
   const { data } = await sharp(imageBuffer)
     .extract(cropBox)
     .resize(80, 80, { fit: 'fill', kernel: sharp.kernel.mitchell })
@@ -101,21 +116,61 @@ async function preprocessForMiniFASNet(imageBuffer, faceBox, scale) {
   return new ort.Tensor('float32', float32Data, [1, 3, 80, 80]);
 }
 
+
 export async function evaluateAntiSpoofing(imageBuffer, faceBox) {
   const { padSession27, padSession40 } = await getPadSessions();
+
+  const metadata = await sharp(imageBuffer).metadata();
+  const crop27 = getExpandedBox(faceBox, metadata.width, metadata.height, 2.7);
+  const crop40 = getExpandedBox(faceBox, metadata.width, metadata.height, 4.0);
+
   const tensor27 = await preprocessForMiniFASNet(imageBuffer, faceBox, 2.7);
   const tensor40 = await preprocessForMiniFASNet(imageBuffer, faceBox, 4.0);
 
-  const out27 = await padSession27.run({ [padSession27.inputNames[0]]: tensor27 });
-  const out40 = await padSession40.run({ [padSession40.inputNames[0]]: tensor40 });
+  const out27 = await padSession27.run({
+    [padSession27.inputNames[0]]: tensor27
+  });
 
-  const probs27 = softmax(Array.from(out27[padSession27.outputNames[0]].data));
-  const probs40 = softmax(Array.from(out40[padSession40.outputNames[0]].data));
+  const out40 = await padSession40.run({
+    [padSession40.inputNames[0]]: tensor40
+  });
 
-  // Official Strict 50/50 Dual-Scale Fusion & 0.85 Threshold (Zero Security Compromise)
+  const logits27 = Array.from(out27[padSession27.outputNames[0]].data);
+  const logits40 = Array.from(out40[padSession40.outputNames[0]].data);
+
+  const probs27 = softmax(logits27);
+  const probs40 = softmax(logits40);
+
   const realScore = (probs27[1] + probs40[1]) / 2;
   const printSpoofScore = (probs27[0] + probs40[0]) / 2;
   const replaySpoofScore = (probs27[2] + probs40[2]) / 2;
+
+  console.log('[PAD-DEBUG]', JSON.stringify({
+    image: {
+      width: metadata.width,
+      height: metadata.height
+    },
+    faceBox,
+    crop27,
+    crop40,
+    model27: {
+      inputName: padSession27.inputNames[0],
+      outputName: padSession27.outputNames[0],
+      logits: logits27,
+      probabilities: probs27
+    },
+    model40: {
+      inputName: padSession40.inputNames[0],
+      outputName: padSession40.outputNames[0],
+      logits: logits40,
+      probabilities: probs40
+    },
+    fused: {
+      realScore,
+      printSpoofScore,
+      replaySpoofScore
+    }
+  }));
 
   return {
     isReal: realScore > 0.85,

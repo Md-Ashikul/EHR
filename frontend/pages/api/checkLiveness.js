@@ -51,9 +51,16 @@ function euclidean(a, b) {
 }
 
 async function analyzeFrame(buf, needExpressions) {
-  const img = bufferToImage(await normalizeForDetection(buf));
-  const base = faceapi.detectSingleFace(img).withFaceLandmarks();
-  const det = needExpressions ? await base.withFaceExpressions().withFaceDescriptor() : await base.withFaceDescriptor();
+  const runDetect = async (inputBuf) => {
+    const img = bufferToImage(inputBuf);
+    const base = faceapi.detectSingleFace(img).withFaceLandmarks();
+    return needExpressions
+      ? await base.withFaceExpressions().withFaceDescriptor()
+      : await base.withFaceDescriptor();
+  };
+
+  let det = await runDetect(await normalizeForDetection(buf));
+  if (!det) det = await runDetect(buf);
   if (!det) return null;
 
   const box = det.detection.box;
@@ -196,6 +203,8 @@ async function processBurst(req, res, session, t0) {
     const anchorPad =
       challenge === 'blink'
         ? Math.min(analyzed[0].pad.realScore, analyzed[2].pad.realScore)
+        : challenge === 'smile'
+        ? Math.min(analyzed[0].pad.realScore, analyzed[1].pad.realScore)
         : analyzed[0].pad.realScore;
     const minLuma = Math.min(...analyzed.map((a) => a.luma));
 
