@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MediaPipe blink frame capture v3 — EHR liveness</title>
+<!--
+  STANDALONE CAPTURE PAGE — does not touch the EHR app.
+  Purpose: capture the REAL raw camera frames of a blink (open -> closed
+  -> open) at full camera resolution, so an eye open/closed classifier
+  (blinkcnn) can be retested offline on exactly what the server would
+  see — instead of on a washed-out screenshot of the browser preview.
+
+  Background (2026-11-30): face-api EAR stays 0.27 even with eyes fully
+  closed (MediaPipe reads L 0.81 / R 0.78 on the same frame), so the
+  server's EAR blink rule is unmeasurable on this VGA webcam. The
+  off-the-shelf classifiers tested offline (see
+  workspace/eye-classifier-test/TEST-REPORT.md) did NOT separate
+  closed from open on screenshot crops — but those crops were
+  hand-placed and the closed-eye image was a screenshot, far worse
+  than raw frames. This page removes both caveats: it saves the raw
+  frames, and landmark-derived eye crops at the vendor's 2.0x
+  convention, with a JSON manifest of the exact crop boxes.
+
+  HOW TO RUN:
+    1. Copy this file into  frontend/public/  of the EHR repo.
+    2. cd frontend && npm run dev
+    3. Open  http://localhost:3000/mediapipe-blink-capture-v3.html
+       (it first tries the vendored model at /models/face_landmarker.task
+       + wasm at /mediapipe/wasm — already installed for the blink
+       integration — and falls back to CDN if those are missing, so
+       the first load needs internet only in that fallback case.)
+    4. Click Start camera, allow access, look straight with eyes open
+       ~3 s (baseline calibrates), then keep blinking naturally,
+       ~2 s apart, until 4 blinks are ACCEPTED (see v3 note below —
+       discarded blinks are normal; just blink again). Optional
+       negatives: one wink and one ~2 s held-shut (both should NOT
+       capture a blink).
+    5. Download the files for each accepted blink (3 full frames +
+       6 eye crops + manifest JSON) and send them to Luna.
+
+  What it does NOT do: it sends nothing anywhere and changes no
+  thresholds. It only saves PNGs locally in your browser.
+
+  v2 (2026-12-01) — SNAPSHOT-TIMING FIX (INSUFFICIENT). v1 saved the
+  wrong frames because snapFrame() ran AFTER detectForVideo()
+  returned, so the canvas showed a live frame ~1 inference cycle
+  NEWER than the scored frame. v2 reordered the snapshot and added a
+  video.currentTime guard — but the v2 re-capture was corrupted the
+  same way (see workspace/eye-classifier-test/CLEAN-SET-REPORT.md):
+  F0 again contained closed-phase frames in 10/10 blinks and 3/10
+  blinks still had a byte-identical frame in two slots, because
+  snapFrame() still ran after detectForVideo() (the saved canvas was
+  still ~30 ms newer than the scored frame) and currentTime is a
+  media clock, not a frame identity. Do NOT use v1 or v2 again.
+
+  v3 (2026-12-01) — NEVER TRUST TIMING; SCORE THE SAVED BYTES.
+  Two changes make a mislabelled set impossible to send:
+    (a) Detection runs ON THE SNAPSHOT ITSELF. Each tick snapshots
+        first, then the landmarker runs in IMAGE mode on that exact
+        canvas (detect(canvas)), so the scores and landmarks describe
+        the very pixels that may be saved — there is no "newer live
+        frame" left to leak in.
+    (b) CONTENT VERIFICATION before acceptance. When a blink
+        completes, the page re-scores the three SAVED canvases and
+        only accepts the blink if saved-F0 reads open, saved-F1 reads
+        closed and saved-F2 reads open against the same adaptive
+        thresholds. Any blink that fails is discarded on the spot
+        (the log says which slot failed and its re-scored values)
+        and is never counted or downloadable. The verification
+        scores are recorded in the manifest under "verified".
+-->
+<style>
+  body { font-family: system-ui, sans-serif; margin: 16px; max-width: 920px; }
+  video { width: 480px; max-width: 100%; transform: scaleX(-1); background:#111; }
+  .row { display: flex; gap: 24px; flex-wrap: wrap; align-items: flex-start; }
+  table { border-collapse: collapse; } td, th { border: 1px solid #d1d5db; padding: 4px 8px; font-size: 14px; }
+  #log { white-space: pre-wrap; background: #f9fafb; border: 1px solid #d1d5db; padding: 8px; height: 180px; overflow: auto; font-size: 13px; }
+  button { padding: 8px 14px; margin: 4px 8px 4px 0; cursor: pointer; }
+  .big { font-size: 20px; font-weight: 700; }
+  .ok { color: #16a34a; } .bad { color: #dc2626; }
+  .thumb { width: 160px; border: 1px solid #d1d5db; margin: 4px 4px 0 0; }
+  .blink-box { border: 1px solid #d1d5db; padding: 8px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h2>Blink frame capture — v3</h2>
+<p>Captures <b>raw</b> open → closed → open frames (640×480 PNG) for offline
+classifier testing. Same MediaPipe sensor and same adaptive thresholds as the
+blink integration: closed = baseline + 0.30 (clamped 0.52–0.78),
+re-open = baseline + 0.12, both eyes required. <b>v3:</b> detection runs on
+the saved snapshot itself (IMAGE mode), and every blink is
+<b>content-verified</b> — the three saved frames are re-scored before the
+blink is accepted, so a mislabelled blink is discarded automatically and
+can never be sent.</p>
+
+<button id="start">Start camera</button>
+<button id="reset" disabled>Reset</button>
+<p id="status">Not started.</p>
+
+<div class="row">
+  <div>
+    <video id="cam" autoplay playsinline muted></video>
+    <p>eyeBlinkLeft <span id="lv" class="big">–</span> &nbsp; eyeBlinkRight <span id="rv" class="big">–</span></p>
+    <p>State: <span id="state" class="big">–</span></p>
+  </div>
+  <div>
+    <table>
+      <tr><th>Video</th><td id="vid">–</td></tr>
+      <tr><th>Open baseline L / R</th><td id="base">collecting…</td></tr>
+      <tr><th>Closed trigger L / R</th><td id="trig">–</td></tr>
+      <tr><th>Blinks accepted (verified)</th><td id="blinks" class="big">0</td></tr>
+      <tr><th>Blinks discarded</th><td id="discards">0</td></tr>
+    </table>
+    <h3>Protocol</h3>
+    <ol>
+      <li>Daylight, same seat/position as your usual registration test.</li>
+      <li>Look straight, eyes open, ~3 seconds (baseline calibrates).</li>
+      <li>Blink <b>naturally</b>, ~2 seconds apart, and <b>keep blinking until 4 blinks are ACCEPTED</b>. No slow motion, no held blink.</li>
+      <li><b>Discards are normal and expected.</b> Before accepting a blink, the page re-scores the three saved frames; if saved-F0 doesn't read open, saved-F1 doesn't read closed, or saved-F2 doesn't read open, the blink is thrown away (the log says which slot failed) — just blink again. A bad set cannot be sent.</li>
+      <li>Thumbnails are still shown for each accepted blink, but you no longer have to eyeball them — acceptance already means the saved frames re-scored correctly (look for "✓ verified").</li>
+      <li>For each accepted blink below, click <b>Download all files</b> and send the PNGs + the JSON manifest to Luna.</li>
+      <li>Optional extra: one more blink sitting <b>much closer</b> (face ~45–50% of frame height) — same download, as the next blink number. That also tests whether EAR/landmarks improve up close.</li>
+    </ol>
+  </div>
+</div>
+<div id="captures"></div>
+<h3>Event log</h3>
+<div id="log"></div>
+
+<script type="module">
+const CDN = "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14";
+const CDN_MODEL = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task";
+// Vendored copies already installed for the blink integration:
+const LOCAL_MODEL = "/models/face_landmarker.task";
+const LOCAL_WASM = "/mediapipe/wasm";
+
+const $ = id => document.getElementById(id);
+const video = $("cam");
+let landmarker = null, running = false, sourceUsed = null;
+let baseSamples = [], baseDone = false, baseL = null, baseR = null;
+let closedL = 0.65, closedR = 0.65, openL = 0.4, openR = 0.4;
+let ev = null; // current blink event being captured
+let captures = [];
+let discards = 0;
+let lastFrameT = 0;
+let lastVideoT = -1; // video.currentTime of the last processed snapshot (secondary dedupe)
+
+// MediaPipe 478-point mesh eye outlines. eyeBlinkLeft is the subject's
+// LEFT eye -> landmark set starting 362; eyeBlinkRight -> set starting 33.
+const EYE_L = [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398];
+const EYE_R = [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246];
+
+function log(msg) { $("log").textContent += msg + "\n"; $("log").scrollTop = 1e6; }
+function score(cats, name) { const c = cats && cats.find(x => x.categoryName === name); return c ? c.score : null; }
+
+// Run IMAGE-mode detection on one canvas and return its eyeBlink
+// scores {L, R} — or null if no face / no scores. Used both for the
+// per-tick scoring (on the fresh snapshot) and for content
+// verification (re-scoring the saved slot canvases).
+function detectOnCanvas(canvas) {
+  const res = landmarker.detect(canvas);
+  const cats = res.faceBlendshapes && res.faceBlendshapes[0] && res.faceBlendshapes[0].categories;
+  const lm = res.faceLandmarks && res.faceLandmarks[0];
+  if (!cats || !lm) return null;
+  const L = score(cats, "eyeBlinkLeft"), R = score(cats, "eyeBlinkRight");
+  if (L === null || R === null) return null;
+  return { L, R, landmarks: lm };
+}
+
+// v3 CONTENT VERIFICATION: re-score the three SAVED canvases and
+// check them against the same adaptive thresholds used live —
+// F0 open, F1 closed, F2 open, both eyes. Returns the verified scores
+// plus a list of human-readable failures (empty = accept).
+function verifyBlink(cap) {
+  const v = {};
+  const failures = [];
+  const slots = [
+    ["f0", cap.f0, "open", (s) => s.L <= openL && s.R <= openR],
+    ["f1", cap.f1, "closed", (s) => s.L >= closedL && s.R >= closedR],
+    ["f2", cap.f2, "open", (s) => s.L <= openL && s.R <= openR],
+  ];
+  for (const [key, frame, want, ok] of slots) {
+    const label = key.toUpperCase();
+    let s = null;
+    try { s = detectOnCanvas(frame.canvas); } catch (e) { s = null; }
+    if (!s) { failures.push("saved " + label + " could not be re-scored (no face found)"); continue; }
+    v[key] = { L: +s.L.toFixed(3), R: +s.R.toFixed(3) };
+    if (!ok(s)) failures.push("saved " + label + " re-scored L=" + s.L.toFixed(2) + " R=" + s.R.toFixed(2) + " (not " + want + ")");
+  }
+  return { verified: v, failures };
+}
+
+// Snapshot the CURRENT raw video frame into a fresh canvas (unmirrored:
+// drawImage reads the video, not the CSS-mirrored preview).
+function snapFrame() {
+  const c = document.createElement("canvas");
+  c.width = video.videoWidth; c.height = video.videoHeight;
+  c.getContext("2d").drawImage(video, 0, 0, c.width, c.height);
+  return c;
+}
+
+// Landmark-derived eye geometry for one eye, in pixels, computed from
+// the detection result of the snapshot canvas itself (v3: landmarks
+// and pixels always come from the same canvas — w/h are that canvas's
+// dimensions, not the live video element's).
+// Vendor (blinkcnn) convention: square crop, side = 2.0 x eye width,
+// centred on the eye centre, height 0.8x of that on each side (same
+// convention as sweep_bc.py in workspace/eye-classifier-test/).
+function eyeGeom(landmarks, idxs, w, h) {
+  const pts = idxs.map(i => landmarks[i]);
+  const xs = pts.map(p => p.x * w);
+  const ys = pts.map(p => p.y * h);
+  const minX = Math.min(...xs), maxX = Math.max(...xs);
+  const cx = (minX + maxX) / 2, cy = (Math.min(...ys) + Math.max(...ys)) / 2;
+  const ew = maxX - minX;
+  const half = ew * 2.0 / 2; // 2.0x vendor convention
+  const box = {
+    left: Math.max(0, Math.round(cx - half)),
+    top: Math.max(0, Math.round(cy - half * 0.8)),
+    right: Math.min(w, Math.round(cx + half)),
+    bottom: Math.min(h, Math.round(cy + half * 0.8)),
+  };
+  return { cx: +cx.toFixed(1), cy: +cy.toFixed(1), width: +ew.toFixed(1), box };
+}
+
+// Crop one eye from a full-frame canvas using the recorded geometry.
+function cropEye(frameCanvas, geom) {
+  const b = geom.box;
+  const c = document.createElement("canvas");
+  c.width = b.right - b.left; c.height = b.bottom - b.top;
+  c.getContext("2d").drawImage(frameCanvas, b.left, b.top, c.width, c.height, 0, 0, c.width, c.height);
+  return c;
+}
+
+function downloadCanvas(canvas, filename) {
+  canvas.toBlob(blob => {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+  }, "image/png");
+}
+function downloadJSON(obj, filename) {
+  const blob = new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob); a.download = filename; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+async function makeLandmarker() {
+  const { FaceLandmarker, FilesetResolver } = await import(CDN + "/vision_bundle.mjs");
+  // Try vendored model + wasm first (already on this PC, works offline).
+  try {
+    const fileset = await FilesetResolver.forVisionTasks(LOCAL_WASM);
+    const lm = await FaceLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: LOCAL_MODEL, delegate: "CPU" },
+      runningMode: "IMAGE", numFaces: 1,
+      outputFaceBlendshapes: true, outputFaceLandmarks: true,
+    });
+    sourceUsed = "local vendored model (/models/face_landmarker.task, CPU)";
+    return lm;
+  } catch (e) {
+    log("Local model/wasm not usable (" + e.message + ") — falling back to CDN.");
+    const fileset = await FilesetResolver.forVisionTasks(CDN + "/wasm");
+    const lm = await FaceLandmarker.createFromOptions(fileset, {
+      baseOptions: { modelAssetPath: CDN_MODEL, delegate: "CPU" },
+      runningMode: "IMAGE", numFaces: 1,
+      outputFaceBlendshapes: true, outputFaceLandmarks: true,
+    });
+    sourceUsed = "CDN model (CPU)";
+    return lm;
+  }
+}
+
+$("start").onclick = async () => {
+  $("start").disabled = true;
+  $("status").textContent = "Loading MediaPipe…";
+  try {
+    landmarker = await makeLandmarker();
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 480 }, audio: false });
+    video.srcObject = stream;
+    await video.play();
+    running = true; baseSamples = []; baseDone = false; ev = null; captures = []; discards = 0;
+    $("discards").textContent = "0";
+    $("reset").disabled = false;
+    $("vid").textContent = video.videoWidth + "x" + video.videoHeight;
+    $("status").textContent = "Running (" + sourceUsed + "). Look straight, eyes open ~3 s.";
+    log("Started. " + sourceUsed + " video=" + video.videoWidth + "x" + video.videoHeight);
+    requestAnimationFrame(loop);
+  } catch (e) {
+    $("status").textContent = "ERROR: " + e.message;
+    $("start").disabled = false;
+  }
+};
+
+function loop() {
+  if (!running) return;
+  requestAnimationFrame(loop);
+  const now = performance.now();
+  if (video.readyState < 2 || now === lastFrameT) return;
+  lastFrameT = now;
+  // Secondary dedupe (kept from v2): skip rAF ticks where the camera
+  // frame has not advanced — rAF runs ~60 Hz, the camera ~30 fps.
+  // This is only a dedupe now; correctness no longer depends on it.
+  if (video.currentTime === lastVideoT) return;
+  lastVideoT = video.currentTime;
+  // v3: snapshot FIRST, then run detection ON THE SNAPSHOT CANVAS
+  // ITSELF (IMAGE mode). The scores and landmarks below describe this
+  // exact canvas — the same canvas that may be saved into a slot — so
+  // a saved frame can never be newer than its scores (the v1/v2
+  // defect: snapFrame() ran after detectForVideo() returned, saving a
+  // frame ~one inference cycle newer than the one that was scored).
+  const tickCanvas = snapFrame();
+  const tickVideoT = video.currentTime;
+  let det;
+  try { det = detectOnCanvas(tickCanvas); } catch (e) { log("detect error: " + e.message); running = false; return; }
+  if (!det) { $("state").textContent = "no face"; return; }
+  const L = det.L, R = det.R, lm = det.landmarks;
+  $("lv").textContent = L.toFixed(2); $("rv").textContent = R.toFixed(2);
+
+  // Baseline: first 2.5 s of mostly-open samples (same idea as integration).
+  if (!baseDone) {
+    if (L < 0.30 && R < 0.30) baseSamples.push([L, R]);
+    if (loop.t0 === undefined) loop.t0 = performance.now();
+    if (baseSamples.length > 10 && performance.now() - loop.t0 > 2500) {
+      baseL = baseSamples.reduce((a, s) => a + s[0], 0) / baseSamples.length;
+      baseR = baseSamples.reduce((a, s) => a + s[1], 0) / baseSamples.length;
+      baseDone = true;
+      closedL = Math.min(0.78, Math.max(0.52, baseL + 0.30));
+      closedR = Math.min(0.78, Math.max(0.52, baseR + 0.30));
+      openL = baseL + 0.12; openR = baseR + 0.12;
+      $("base").textContent = baseL.toFixed(3) + " / " + baseR.toFixed(3);
+      $("trig").textContent = closedL.toFixed(2) + " / " + closedR.toFixed(2) + " (reopen " + openL.toFixed(2) + " / " + openR.toFixed(2) + ")";
+      log("Baseline: L=" + baseL.toFixed(3) + " R=" + baseR.toFixed(3) + " | closed trigger L=" + closedL.toFixed(2) + " R=" + closedR.toFixed(2));
+      $("status").textContent = "Baseline set. Blink naturally until 4 blinks are accepted — discards are normal, just blink again.";
+    }
+    $("state").textContent = "calibrating…";
+    return;
+  }
+
+  const bothClosed = L >= closedL && R >= closedR;
+  const bothOpen = L <= openL && R <= openR;
+  const gL = eyeGeom(lm, EYE_L, tickCanvas.width, tickCanvas.height), gR = eyeGeom(lm, EYE_R, tickCanvas.width, tickCanvas.height);
+
+  // While still open and no closure yet, keep refreshing F0 so it is the
+  // LAST open frame before the blink, not the first frame of the session.
+  if (ev !== null && ev.peak === undefined && bothOpen) {
+    ev.openCanvas = tickCanvas; ev.openL = L; ev.openR = R; ev.openVideoT = tickVideoT;
+    ev.openGeomL = gL; ev.openGeomR = gR; ev.t0 = now;
+    $("state").textContent = "open — ready";
+    return;
+  }
+
+  if (ev === null) {
+    // Keep refreshing the open frame while eyes are open.
+    if (bothOpen) { ev = { openCanvas: tickCanvas, openL: L, openR: R, openVideoT: tickVideoT, openGeomL: gL, openGeomR: gR, t0: now }; }
+    $("state").textContent = bothOpen ? "open — ready" : "open";
+    return;
+  }
+
+  if (ev.peak === undefined && bothClosed) {
+    // First closed tick: the open frame just saved is F0.
+    ev.peak = { canvas: tickCanvas, L, R, videoT: tickVideoT, geomL: gL, geomR: gR, minScore: Math.min(L, R) };
+    ev.tClosed = now;
+    $("state").textContent = "CLOSED — peak " + Math.min(L, R).toFixed(2);
+    log("Closed detected: L=" + L.toFixed(2) + " R=" + R.toFixed(2));
+  } else if (ev.peak !== undefined && bothClosed) {
+    // Track the deepest closure; F1 must be the frame MediaPipe scored deepest.
+    const m = Math.min(L, R);
+    if (m > ev.peak.minScore) {
+      ev.peak = { canvas: tickCanvas, L, R, videoT: tickVideoT, geomL: gL, geomR: gR, minScore: m };
+      $("state").textContent = "CLOSED — peak " + m.toFixed(2);
+    }
+    if (now - ev.tClosed > 1500) { log("Held closed >1500 ms — discarded (not a natural blink)."); ev = null; }
+  } else if (ev.peak !== undefined && bothOpen) {
+    // Reopened: this frame is F2, event complete — but NOT yet
+    // accepted. v3 content verification re-scores the three saved
+    // canvases first; only a blink whose saved bytes re-score
+    // open/closed/open is counted.
+    const cand = {
+      spanMs: Math.round(now - ev.t0),
+      peakMinScore: +ev.peak.minScore.toFixed(3),
+      f0: { L: +ev.openL.toFixed(3), R: +ev.openR.toFixed(3), videoT: ev.openVideoT, canvas: ev.openCanvas, geomL: ev.openGeomL, geomR: ev.openGeomR },
+      f1: { L: +ev.peak.L.toFixed(3), R: +ev.peak.R.toFixed(3), videoT: ev.peak.videoT, canvas: ev.peak.canvas, geomL: ev.peak.geomL, geomR: ev.peak.geomR },
+      f2: { L: +L.toFixed(3), R: +R.toFixed(3), videoT: tickVideoT, canvas: tickCanvas, geomL: gL, geomR: gR },
+    };
+    const chk = verifyBlink(cand);
+    if (chk.failures.length === 0) {
+      const n = captures.length + 1;
+      const cap = { n, ...cand, verified: chk.verified };
+      captures.push(cap);
+      $("blinks").textContent = captures.length;
+      $("state").textContent = "blink #" + n + " accepted ✓ verified";
+      $("status").textContent = captures.length >= 4
+        ? "4 blinks accepted and verified — download each blink's files below and send them to Luna."
+        : "Blink #" + n + " accepted ✓ verified. " + (4 - captures.length) + " more to go — keep blinking.";
+      log("BLINK #" + n + " captured ✓ verified: span " + cap.spanMs + " ms, peak min-eye " + cap.peakMinScore.toFixed(2) +
+          " | F0 L=" + cap.f0.L + " R=" + cap.f0.R + " | F1 L=" + cap.f1.L + " R=" + cap.f1.R + " | F2 L=" + cap.f2.L + " R=" + cap.f2.R +
+          " | verified F0 L=" + chk.verified.f0.L + " R=" + chk.verified.f0.R + " | F1 L=" + chk.verified.f1.L + " R=" + chk.verified.f1.R + " | F2 L=" + chk.verified.f2.L + " R=" + chk.verified.f2.R);
+      renderCapture(cap);
+    } else {
+      discards++;
+      $("discards").textContent = discards;
+      const why = chk.failures.join("; ");
+      $("state").textContent = "blink discarded — " + why;
+      $("status").textContent = "Blink discarded — " + why + ". Blink again.";
+      log("Blink discarded — " + why + ". Blink again. (discard #" + discards + ")");
+    }
+    ev = null;
+  }
+}
+
+function renderCapture(cap) {
+  const box = document.createElement("div");
+  box.className = "blink-box";
+  const title = document.createElement("h3");
+  title.textContent = "Blink #" + cap.n + " ✓ verified — span " + cap.spanMs + " ms, peak " + cap.peakMinScore.toFixed(2);
+  box.appendChild(title);
+  // Thumbnails of the three full frames.
+  [["F0 open", cap.f0], ["F1 closed", cap.f1], ["F2 open", cap.f2]].forEach(([label, f]) => {
+    const img = document.createElement("img");
+    img.className = "thumb"; img.src = f.canvas.toDataURL("image/png"); img.alt = label; img.title = label;
+    box.appendChild(img);
+  });
+  const dl = document.createElement("button");
+  dl.textContent = "Download all files for blink #" + cap.n;
+  dl.onclick = () => {
+    const p = "blink" + cap.n;
+    downloadCanvas(cap.f0.canvas, p + "-open.png");
+    downloadCanvas(cap.f1.canvas, p + "-closed.png");
+    downloadCanvas(cap.f2.canvas, p + "-reopen.png");
+    [["f0", cap.f0], ["f1", cap.f1], ["f2", cap.f2]].forEach(([key, f]) => {
+      downloadCanvas(cropEye(f.canvas, f.geomL), p + "-" + key + "-eyeL-2x.png");
+      downloadCanvas(cropEye(f.canvas, f.geomR), p + "-" + key + "-eyeR-2x.png");
+    });
+    downloadJSON({
+      page: "mediapipe-blink-capture-v3.html",
+      captureMode: "v3 — detection run on the saved canvas (IMAGE mode); slots content-verified by re-scoring the saved canvases before acceptance",
+      blink: cap.n, spanMs: cap.spanMs, peakMinScore: cap.peakMinScore,
+      verified: cap.verified,
+      video: { width: video.videoWidth, height: video.videoHeight },
+      baseline: { L: baseL, R: baseR },
+      thresholds: { closedL, closedR, openL, openR },
+      cropConvention: "square crop, side = 2.0 x eye width (MediaPipe landmark eye width), centred on eye centre; height = 0.8 x side each side — blinkcnn vendor convention (see TEST-REPORT.md)",
+      eyeLandmarkSets: { leftSubjectEye: EYE_L, rightSubjectEye: EYE_R },
+      frames: {
+        f0_open: { mpL: cap.f0.L, mpR: cap.f0.R, videoT: cap.f0.videoT, geomL: cap.f0.geomL, geomR: cap.f0.geomR, verifiedL: cap.verified.f0.L, verifiedR: cap.verified.f0.R },
+        f1_closed: { mpL: cap.f1.L, mpR: cap.f1.R, videoT: cap.f1.videoT, geomL: cap.f1.geomL, geomR: cap.f1.geomR, verifiedL: cap.verified.f1.L, verifiedR: cap.verified.f1.R },
+        f2_reopen: { mpL: cap.f2.L, mpR: cap.f2.R, videoT: cap.f2.videoT, geomL: cap.f2.geomL, geomR: cap.f2.geomR, verifiedL: cap.verified.f2.L, verifiedR: cap.verified.f2.R },
+      },
+      files: [p + "-open.png", p + "-closed.png", p + "-reopen.png",
+        p + "-f0-eyeL-2x.png", p + "-f0-eyeR-2x.png",
+        p + "-f1-eyeL-2x.png", p + "-f1-eyeR-2x.png",
+        p + "-f2-eyeL-2x.png", p + "-f2-eyeR-2x.png"],
+    }, p + "-manifest.json");
+    $("status").textContent = "Blink #" + cap.n + " files downloading — send the PNGs + manifest JSON to Luna.";
+  };
+  box.appendChild(document.createElement("br"));
+  box.appendChild(dl);
+  $("captures").appendChild(box);
+}
+
+$("reset").onclick = () => {
+  captures = []; discards = 0; ev = null; baseSamples = []; baseDone = false; loop.t0 = undefined;
+  $("captures").innerHTML = ""; $("log").textContent = "";
+  $("blinks").textContent = "0"; $("discards").textContent = "0"; $("base").textContent = "collecting…"; $("trig").textContent = "–";
+  log("Reset. Look straight, eyes open ~3 s to recalibrate.");
+};
+</script>
+</body>
+</html>

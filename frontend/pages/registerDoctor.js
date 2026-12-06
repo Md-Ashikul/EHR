@@ -61,6 +61,24 @@ const BLINK_OPEN_EAR = 0.22;
 const BASELINE_WINDOW_MS = 3000;
 const BASELINE_MIN_SAMPLES = 4;
 
+// MediaPipe blink sensor (blink step ONLY — every other gesture still uses face-api as before).
+// These are CLIENT trigger levels for the dedicated eyeBlink classifier, calibrated per eye from
+// the user's own open-eye baseline measured at the start of the blink step. They do NOT replace
+// or loosen any server rule: the server still verifies the submitted burst itself, with its own
+// blendshape sensor (both-eyes bar 0.50), PAD 0.85, identity and continuity checks, unchanged.
+const MP_CLOSED_DELTA = 0.3; // eye counts as closed at baseline + 0.30
+const MP_REOPEN_DELTA = 0.12; // eye counts as re-opened at baseline + 0.12
+const MP_CLOSED_MIN = 0.52; // absolute floor for the closed trigger
+const MP_CLOSED_MAX = 0.78; // absolute cap for the closed trigger
+const MP_MAX_EVENT_MS = 1400; // a blink event must complete within this; longer = eyes held shut, not a blink
+const MP_CALIB_SAMPLES = 12; // open-eye samples used to calibrate the per-eye baseline
+const MP_PEAK_DELTA = 0.4; // an event is only sent if its peak min-eye score reached the
+// session's min-eye baseline + 0.40. RELATIVE, not a fixed number: the fixed 0.70 used
+// before was calibrated on one session (baseline ~0.27, peaks 0.87/0.79) and would have
+// discarded 8 of 9 genuine blinks in another (baseline 0.179/0.173, peaks 0.596–0.725);
+// baseline + 0.40 fits both (gate ≈0.58 there, ≈0.67–0.70 in the benchmark session).
+// This gate only decides when the client sends a burst — the server verifies it.
+
 const LOCK_BORDER = {
   idle: "border-red-500",
   holding: "border-yellow-400",
@@ -359,6 +377,23 @@ export default function RegisterDoctor() {
       let lastLockCenter = null;
       let transitionUntil = 0;
 
+      // ---- MediaPipe blink sensor state (only used while challengeId === "blink") ----
+      let mpLandmarker = null;
+      let mpLoadState = "idle"; // idle | loading | ready | failed
+      let mpBurst = null;
+      let mpPhase = "calibrating"; // calibrating | waiting | closed
+      let mpBaseSamples = [];
+      let mpBaseL = null;
+      let mpBaseR = null;
+      let mpLastL = null;
+      let mpLastR = null;
+      let mpClosedT = 0;
+      let mpPeakScore = 0;
+      let mpOpenT = null;
+      let mpPeakT = null;
+      let mpOpenFrame = null; // canvas snapshot of the latest open-eye frame (becomes F0)
+      let mpPeakFrame = null; // canvas snapshot of the deepest-closure frame (becomes F1)
+
       const speakInstruction = (text) => {
         if (typeof window !== "undefined" && "speechSynthesis" in window) {
           window.speechSynthesis.cancel();
@@ -379,7 +414,182 @@ export default function RegisterDoctor() {
         prevYaw = null;
         prevSmile = null;
         prevEar = null;
+        // MediaPipe blink sensor: re-arm and recalibrate for the next attempt/step
+        mpBurst = null;
+        mpPhase = "calibrating";
+        mpBaseSamples = [];
+        mpBaseL = null;
+        mpBaseR = null;
+        mpOpenT = null;
+        mpPeakT = null;
+        mpPeakScore = 0;
+        mpOpenFrame = null;
+        mpPeakFrame = null;
       };
+
+      // ---- MediaPipe blink sensor ----
+      // Draws the current video frame (same mirror handling as rawCanvas) into a canvas we own.
+      const mpDrawFrame = (ctx, canvas) => {
+        const v = webcamRef.current?.video;
+        if (!v || !v.videoWidth) return false;
+        if (canvas.width !== v.videoWidth || canvas.height !== v.videoHeight) {
+          canvas.width = v.videoWidth;
+          canvas.height = v.videoHeight;
+        }
+        if (mirrorRef.current) {
+          ctx.save();
+          ctx.translate(v.videoWidth, 0);
+          ctx.scale(-1, 1);
+          ctx.drawImage(v, 0, 0, v.videoWidth, v.videoHeight);
+          ctx.restore();
+        } else {
+          ctx.drawImage(v, 0, 0, v.videoWidth, v.videoHeight);
+        }
+        return true;
+      };
+
+      let mpLastVideoTime = -1;
+      const mpTick = () => {
+        if (cancelled) return;
+        requestAnimationFrame(mpTick);
+        if (mpLoadState !== "ready" || !mpLandmarker) return;
+        // The sensor only works during the blink step of a live session.
+        if (!sessionIdRef.current || challengeOrderRef.current[challengeIdxRef.current] !== "blink") return;
+        const v = webcamRef.current?.video;
+        if (!v || v.readyState < 2 || !v.videoWidth) return;
+        if (v.currentTime === mpLastVideoTime) return; // one inference per camera frame
+        mpLastVideoTime = v.currentTime;
+
+        let res;
+        try {
+          res = mpLandmarker.detectForVideo(v, performance.now());
+        } catch (e) {
+          return;
+        }
+        const cats = res?.faceBlendshapes?.[0]?.categories;
+        if (!cats) return;
+        const sL = cats.find((c) => c.categoryName === "eyeBlinkLeft")?.score;
+        const sR = cats.find((c) => c.categoryName === "eyeBlinkRight")?.score;
+        if (typeof sL !== "number" || typeof sR !== "number") return;
+        mpLastL = sL;
+        mpLastR = sR;
+        if (mpBurst) return; // a completed burst is waiting for the main loop to submit it
+
+        const now = performance.now();
+
+        // Calibrate this user's open-eye baseline per eye (their open scores are NOT ~0;
+        // the benchmark measured 0.295 / 0.244), then set trigger levels relative to it.
+        if (mpPhase === "calibrating") {
+          if (sL < 0.45 && sR < 0.45) mpBaseSamples.push({ l: sL, r: sR });
+          if (mpBaseSamples.length >= MP_CALIB_SAMPLES) {
+            mpBaseL = median(mpBaseSamples.map((s) => s.l));
+            mpBaseR = median(mpBaseSamples.map((s) => s.r));
+            mpPhase = "waiting";
+            console.log(
+              "[MediaPipe] Blink baseline calibrated | L " + mpBaseL.toFixed(3) + " R " + mpBaseR.toFixed(3)
+            );
+          }
+          return;
+        }
+
+        // Snapshot THIS tick's frame BEFORE acting on the scores. v2 fix: v1 drew the
+        // peak frame from the live video after inference had already returned, so the
+        // "closed" frame sent to the server could be a later, already-reopening frame
+        // (server EAR read ~0.28 on it — an open eye). The snapshot is taken from the
+        // same camera frame the scores describe, and each frame gets its own canvas.
+        const tickCanvas = document.createElement("canvas");
+        if (!mpDrawFrame(tickCanvas.getContext("2d"), tickCanvas)) return;
+
+        const closedL = Math.min(MP_CLOSED_MAX, Math.max(MP_CLOSED_MIN, mpBaseL + MP_CLOSED_DELTA));
+        const closedR = Math.min(MP_CLOSED_MAX, Math.max(MP_CLOSED_MIN, mpBaseR + MP_CLOSED_DELTA));
+        const openL = mpBaseL + MP_REOPEN_DELTA;
+        const openR = mpBaseR + MP_REOPEN_DELTA;
+        const bothOpen = sL <= openL && sR <= openR;
+        const bothClosed = sL >= closedL && sR >= closedR; // a blink moves BOTH eyes; a wink never triggers
+
+        if (mpPhase === "waiting") {
+          if (bothOpen) {
+            // Keep refreshing the open (F0) frame. There is deliberately NO age limit on it:
+            // the user may take as long as they need to START the blink. Only the blink
+            // event itself (below) is time-boxed.
+            mpOpenFrame = tickCanvas;
+            mpOpenT = now;
+          } else if (bothClosed && mpOpenT !== null) {
+            mpPhase = "closed";
+            mpClosedT = now;
+            mpPeakScore = Math.min(sL, sR);
+            mpPeakFrame = tickCanvas;
+            mpPeakT = Math.max(now, mpOpenT + 1);
+          }
+        } else if (mpPhase === "closed") {
+          const score = Math.min(sL, sR);
+          if (score > mpPeakScore) {
+            mpPeakScore = score;
+            mpPeakFrame = tickCanvas;
+            mpPeakT = Math.max(now, mpOpenT + 1);
+          }
+          if (bothOpen) {
+            const span = now - mpOpenT;
+            // Only a DEEP closure is sent: the peak must clear the RELATIVE gate
+            // (this session's min-eye baseline + MP_PEAK_DELTA), otherwise this was
+            // a half-blink whose middle frame cannot show a real closure to the server.
+            const mpPeakMin = Math.min(mpBaseL, mpBaseR) + MP_PEAK_DELTA;
+            if (span >= 40 && span <= MP_MAX_EVENT_MS && mpPeakScore >= mpPeakMin) {
+              mpBurst = [
+                { canvas: mpOpenFrame, t: mpOpenT },
+                { canvas: mpPeakFrame, t: mpPeakT },
+                { canvas: tickCanvas, t: Math.max(now, mpPeakT + 1) },
+              ];
+              console.log(
+                "[MediaPipe] Blink captured | span " + Math.round(span) + "ms | peak " + mpPeakScore.toFixed(2)
+              );
+            } else if (mpPeakScore < mpPeakMin) {
+              console.log(
+                "[MediaPipe] Blink discarded (peak " + mpPeakScore.toFixed(2) + " < " + mpPeakMin.toFixed(2) + " — not a full closure)"
+              );
+            }
+            // Event finished (accepted above, or too slow/shallow): re-arm for the next blink.
+            mpPhase = "waiting";
+            mpOpenT = null;
+            mpPeakT = null;
+            mpOpenFrame = null;
+            mpPeakFrame = null;
+          } else if (now - mpClosedT > MP_MAX_EVENT_MS) {
+            // Eyes held shut too long — that is not a blink. Discard and re-arm.
+            mpPhase = "waiting";
+            mpOpenT = null;
+            mpPeakT = null;
+            mpOpenFrame = null;
+            mpPeakFrame = null;
+          }
+        }
+      };
+
+      const ensureMpLoaded = async () => {
+        if (mpLoadState === "loading" || mpLoadState === "ready") return;
+        mpLoadState = "loading";
+        try {
+          const vision = await import("@mediapipe/tasks-vision");
+          const fileset = await vision.FilesetResolver.forVisionTasks("/mediapipe/wasm");
+          mpLandmarker = await vision.FaceLandmarker.createFromOptions(fileset, {
+            baseOptions: { modelAssetPath: "/models/face_landmarker.task", delegate: "CPU" },
+            runningMode: "VIDEO",
+            numFaces: 1,
+            outputFaceBlendshapes: true,
+          });
+          mpLoadState = "ready";
+          console.log("[MediaPipe] Face Landmarker ready (blink sensor).");
+          requestAnimationFrame(mpTick);
+        } catch (e) {
+          // If the model/wasm files are missing, blink falls back to the original
+          // face-api EAR detection below instead of breaking the whole flow.
+          mpLoadState = "failed";
+          console.error("[MediaPipe] Blink sensor failed to load — falling back to EAR detection:", e);
+        }
+      };
+
+      // Preload the blink sensor during face-lock, so it is ready whenever blink's turn comes.
+      ensureMpLoaded();
 
       while (!cancelled) {
         const video = webcamRef.current?.video;
@@ -616,7 +826,31 @@ export default function RegisterDoctor() {
           }
 
           let burst = null;
-          if (challengeId === "blink") {
+          if (challengeId === "blink" && mpLoadState !== "failed") {
+            // Blink is sensed by MediaPipe (mpTick above), which runs at camera rate and
+            // assembles the same 3-frame burst [open, closed, re-opened] this flow has
+            // always sent. The face-api EAR branch below now runs ONLY as a fallback if
+            // the MediaPipe model failed to load. Server verification is unchanged.
+            ensureMpLoaded();
+            if (mpBurst) {
+              burst = mpBurst;
+              mpBurst = null;
+            } else {
+              blinkDebug =
+                mpLoadState !== "ready"
+                  ? "loading blink sensor (MediaPipe)..."
+                  : mpPhase === "calibrating"
+                  ? "calibrating eye-blink baseline..."
+                  : "MP blink L " +
+                    (mpLastL === null ? "--" : mpLastL.toFixed(2)) +
+                    " R " +
+                    (mpLastR === null ? "--" : mpLastR.toFixed(2)) +
+                    " | " +
+                    mpPhase;
+              await nextFrame();
+              continue;
+            }
+          } else if (challengeId === "blink") {
             // Robust baseline = median of recent open-eye samples. (Before, ONE first sample seeded the
             // baseline and it only ever moved on "strictly still" frames, so a single noisy reading could
             // set a baseline the real eye could not reach again.)

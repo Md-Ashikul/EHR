@@ -8,6 +8,7 @@ import {
   normalizeForDetection,
   measureFaceBrightness,
 } from '../../lib/liveness-utils';
+import { getEyeBlinkScores } from '../../lib/blendshape-blink';
 import {
   getSession,
   sessionTimeError,
@@ -29,6 +30,11 @@ export const config = {
 
 const LOW_LIGHT_LUMA = 70;
 const IDENTITY_THRESHOLD = 0.5;
+// Blink blendshape bar (both eyes): the closed frame must reach it on BOTH eyes,
+// the open frames must stay at or below it on BOTH eyes. Set mid-gap from the
+// measured separation on the user's real VGA frames (v3 capture set, 2026-12-01):
+// open/reopen frames read max-eye <= 0.372, closed frames read min-eye >= 0.657.
+const BLINK_BLENDSHAPE_BAR = 0.5;
 const MAX_FRAME_BYTES = 3 * 1024 * 1024;
 
 // Each gesture must be proven as a MOVEMENT, so the client sends a short burst:
@@ -76,6 +82,28 @@ async function analyzeFrame(buf, needExpressions) {
     pad,
     luma,
   };
+}
+
+// Blink gesture rule — server-side blendshape scores, NOT face-api EAR.
+// The EAR branch inside checkGesture below is unreachable for blink and is kept
+// only as a record of the old rule: on the target VGA webcams the 68 landmarks
+// barely move when the eyes close (fully-closed frames read EAR 0.262–0.288 vs
+// the ~0.232 the ratio rule needed), so that rule cannot be satisfied there.
+// The blendshape sensor measures the same burst with a dedicated eye-state
+// model (see lib/blendshape-blink.js); this bar is its own calibrated rule,
+// not a loosened EAR threshold.
+function checkBlinkBlendshape(scores) {
+  const [open1, closed, open2] = scores;
+  if (Math.max(open1.eyeBlinkLeft, open1.eyeBlinkRight) > BLINK_BLENDSHAPE_BAR) {
+    return 'Eyes not clearly open before the blink.';
+  }
+  if (Math.min(closed.eyeBlinkLeft, closed.eyeBlinkRight) < BLINK_BLENDSHAPE_BAR) {
+    return 'Blink not deep enough — close your eyes fully.';
+  }
+  if (Math.max(open2.eyeBlinkLeft, open2.eyeBlinkRight) > BLINK_BLENDSHAPE_BAR) {
+    return 'Eyes not clearly open after the blink.';
+  }
+  return null;
 }
 
 function checkGesture(challenge, f) {
@@ -220,9 +248,38 @@ async function processBurst(req, res, session, t0) {
         : challenge === 'smile'
         ? !analyzed[0].pad.isReal || analyzed[1].pad.realScore < 0.75
         : !analyzed[0].pad.isReal;
+    // Blink only: verify the burst with the server-side blendshape sensor instead
+    // of the EAR rule. Fail closed: if the verifier cannot run (models missing,
+    // inference error, no face found by its pipeline), the attempt FAILS — it
+    // never falls back to the EAR rule.
+    let blendshapeScores = null;
+    let blendshapeMs = 0;
+    let gestureError;
+    if (challenge === 'blink') {
+      const bsT0 = performance.now();
+      try {
+        blendshapeScores = [];
+        for (const buf of buffers) {
+          const s = await getEyeBlinkScores(buf);
+          if (!s) throw new Error('blendshape pipeline found no face in a burst frame');
+          blendshapeScores.push(s);
+        }
+      } catch (e) {
+        console.error(`[LIVENESS] BLINK blendshape verifier unavailable: ${e.message}`);
+        return registerFailure(res, session, challenge, 'Blink verification is temporarily unavailable. Please try again.');
+      }
+      blendshapeMs = performance.now() - bsT0;
+      gestureError = checkBlinkBlendshape(blendshapeScores);
+    } else {
+      gestureError = checkGesture(challenge, analyzed);
+    }
     const continuityError = checkFaceContinuity(rule, analyzed);
-    const gestureError = checkGesture(challenge, analyzed);
     const identityFailed = identityDistance >= IDENTITY_THRESHOLD;
+    const blendSegment = blendshapeScores
+      ? ` | Blend[${blendshapeScores
+          .map((s, i) => `F${i} L=${s.eyeBlinkLeft.toFixed(3)} R=${s.eyeBlinkRight.toFixed(3)}`)
+          .join(' ')}] BlendMs=${blendshapeMs.toFixed(0)}`
+      : '';
 
     console.log(
       `[LIVENESS] Doctor=${session.doctorId} Step=${session.step + 1}/4 ${challenge.toUpperCase()} | ` +
@@ -232,7 +289,7 @@ async function processBurst(req, res, session, t0) {
               `F${i}[EAR=${a.ear.toFixed(3)} Yaw=${a.yaw.toFixed(2)} Smile=${a.smile.toFixed(2)} Happy=${a.happy.toFixed(2)} PAD=${(a.pad.realScore * 100).toFixed(1)}% Luma=${a.luma.toFixed(0)}]`
           )
           .join(' ') +
-        ` | Span=${Math.round(span)}ms | ID_Dist=${identityDistance.toFixed(3)} | PAD_OK=${!padFailed} Continuity_OK=${!continuityError} Gesture_OK=${!gestureError} | ${(performance.now() - t0).toFixed(0)}ms`
+        ` | Span=${Math.round(span)}ms | ID_Dist=${identityDistance.toFixed(3)} | PAD_OK=${!padFailed} Continuity_OK=${!continuityError} Gesture_OK=${!gestureError}${blendSegment} | ${(performance.now() - t0).toFixed(0)}ms`
     );
 
     if (identityFailed) {
