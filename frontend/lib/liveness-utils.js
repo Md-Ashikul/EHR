@@ -1,7 +1,6 @@
 import * as ortNamespace from 'onnxruntime-node';
 import sharp from 'sharp';
 import path from 'path';
-import fs from 'fs/promises';
 
 const ort = ortNamespace.default || ortNamespace;
 
@@ -81,21 +80,6 @@ function getExpandedBox(box, imgWidth, imgHeight, scale) {
 async function preprocessForMiniFASNet(imageBuffer, faceBox, scale) {
   const metadata = await sharp(imageBuffer).metadata();
   const cropBox = getExpandedBox(faceBox, metadata.width, metadata.height, scale);
-  await fs.mkdir(path.join(process.cwd(), 'debug-pad'), {
-    recursive: true
-  });
-
-  await sharp(imageBuffer)
-    .extract(cropBox)
-    .resize(320, 320, { fit: 'fill' })
-    .png()
-    .toFile(
-      path.join(
-        process.cwd(),
-        'debug-pad',
-        `crop_${scale}_${Date.now()}.png`
-      )
-    );
   const { data } = await sharp(imageBuffer)
     .extract(cropBox)
     .resize(80, 80, { fit: 'fill', kernel: sharp.kernel.mitchell })
